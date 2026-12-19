@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Temporary: remove when AI gateway ships.
-//!
 //! Revoked-token check (PN-5102), as go-proxy's `pkg/auth/revoke.go`. After a
 //! token passes signature, expiry and the org allowlist, its `token_uuid` is
 //! looked up in a per-pod cache and, on a miss, asked of the cluster's
 //! authz-gateway over gRPC (`auth.Auth/IsRevoked` at
-//! `REVOKE_AUTH_GRPC_TARGET`). Only a "revoked" answer rejects: a token
-//! without the claim, a failed or timed-out call, or the pause after one, all
-//! let the request through.
+//! `REVOKE_AUTH_GRPC_TARGET`). A token without the claim (missing, null,
+//! blank or not a string) is looked up the same way by its `org_uuid`, and the
+//! gateway answers "revoked" when that org is whitelisted. Only a
+//! "revoked" answer rejects: a `token_uuid` that is not a UUID, a claim-less
+//! token whose `org_uuid` is not a UUID, a failed or timed-out call, or the
+//! pause after one, all let the request through.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,6 +95,74 @@ impl Default for Settings {
 /// call or `Some(Some(revoked))`.
 type CallResult = Option<Option<bool>>;
 
+/// Check outcomes, as counted by `proxy_revoke_checks_total`. A claim-less
+/// token answered by its org has its own pair; `paused` and `error` are shared
+/// by both lookups.
+const OUTCOME_REVOKED: &str = "revoked";
+const OUTCOME_NOT_REVOKED: &str = "not_revoked";
+/// Not asked: a non-UUID `token_uuid`, or no claim and a non-UUID org.
+const OUTCOME_NO_TOKEN_UUID: &str = "no_token_uuid";
+const OUTCOME_NO_TOKEN_UUID_REVOKED: &str = "no_token_uuid_revoked";
+const OUTCOME_NO_TOKEN_UUID_NOT_REVOKED: &str = "no_token_uuid_not_revoked";
+const OUTCOME_PAUSED: &str = "paused";
+const OUTCOME_ERROR: &str = "error";
+
+/// What is asked about, cached and shared: a token's `token_uuid` or, for a
+/// token without one, its org. The variant keeps a token and an org with the
+/// same UUID apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Token(Uuid),
+    Org(Uuid),
+}
+
+impl Key {
+    /// Picks what to ask about. A blank `token_uuid` (a missing, null or
+    /// non-string claim arrives as "") is asked about by the org. A
+    /// `token_uuid` that is not a UUID can never be revoked, and a claim-less
+    /// token with a non-UUID org has nothing to ask by, so neither is asked
+    /// (`None`).
+    fn for_token(token_uuid: &str, org_uuid: &str) -> Option<Self> {
+        let token_uuid = token_uuid.trim();
+        if token_uuid.is_empty() {
+            Uuid::parse_str(org_uuid.trim()).ok().map(Key::Org)
+        } else {
+            Uuid::parse_str(token_uuid).ok().map(Key::Token)
+        }
+    }
+
+    /// The outcome an answer for this key counts as.
+    fn outcome(self, revoked: bool) -> &'static str {
+        match (self, revoked) {
+            (Key::Token(_), true) => OUTCOME_REVOKED,
+            (Key::Token(_), false) => OUTCOME_NOT_REVOKED,
+            (Key::Org(_), true) => OUTCOME_NO_TOKEN_UUID_REVOKED,
+            (Key::Org(_), false) => OUTCOME_NO_TOKEN_UUID_NOT_REVOKED,
+        }
+    }
+
+    /// The gateway request: the canonical `token_uuid`, or an empty one and
+    /// the canonical org, which the gateway answers by its whitelist.
+    fn request(self) -> IsRevokedRequest {
+        match self {
+            Key::Token(id) => IsRevokedRequest {
+                token_uuid: id.to_string(),
+                org_uuid: String::new(),
+            },
+            Key::Org(org) => IsRevokedRequest {
+                token_uuid: String::new(),
+                org_uuid: org.to_string(),
+            },
+        }
+    }
+}
+
+/// A `token_uuid` or `org_uuid` in the form the gateway and logs use
+/// (lowercase, hyphenated), or the value as sent when it is not a UUID.
+pub(super) fn canonical_uuid(value: &str) -> String {
+    Uuid::parse_str(value.trim()).map_or_else(|_| value.to_string(), |id| id.to_string())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     revoked: bool,
@@ -102,9 +171,9 @@ struct Entry {
 
 #[derive(Default)]
 struct CheckerState {
-    cache: HashMap<Uuid, Entry>,
-    /// One call per token; concurrent misses for the same token wait on it.
-    inflight: HashMap<Uuid, watch::Receiver<CallResult>>,
+    cache: HashMap<Key, Entry>,
+    /// One call per token (or org); concurrent misses for the same key wait on it.
+    inflight: HashMap<Key, watch::Receiver<CallResult>>,
     paused_until: Option<Instant>,
     /// Failed calls since the last successful one, not counting those during a pause.
     failures: u32,
@@ -131,7 +200,10 @@ impl RevokeMetrics {
             checks: IntCounterVec::new(
                 Opts::new(
                     "proxy_revoke_checks_total",
-                    "Revoked-token checks by outcome: revoked, not_revoked, no_token_uuid, paused, error",
+                    "Revoked-token checks by outcome: revoked, not_revoked (by token_uuid); \
+                     no_token_uuid_revoked, no_token_uuid_not_revoked (a token without the claim, \
+                     by org_uuid); no_token_uuid (not asked: a non-UUID token_uuid, or no claim and \
+                     a non-UUID org_uuid); paused, error",
                 ),
                 &["outcome"],
             )
@@ -238,14 +310,16 @@ impl RevokeChecker {
         let client = AuthClient::new(channel);
 
         // Connect now, so the first request does not pay for the handshake
-        // inside its timeout. A non-UUID is answered without a lookup, so this
-        // costs the gateway nothing; its result is not used or counted.
+        // inside its timeout. An empty id with no org is answered `false`
+        // without a lookup, so this costs the gateway nothing; its result is
+        // not used or counted.
         let mut warm = client.clone();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(
                 CONNECT_TIMEOUT,
                 warm.is_revoked(IsRevokedRequest {
                     token_uuid: String::new(),
+                    org_uuid: String::new(),
                 }),
             )
             .await;
@@ -266,42 +340,43 @@ impl RevokeChecker {
         registry.register(Box::new(self.metrics.calls.clone()))
     }
 
-    /// Whether a request carrying this `token_uuid` must be rejected.
-    pub async fn revoked(self: &Arc<Self>, token_uuid: &str) -> bool {
-        // No claim, or not a UUID: it can never be revoked, so there is nothing to ask.
-        let Ok(id) = Uuid::parse_str(token_uuid.trim()) else {
-            self.metrics.outcome("no_token_uuid");
+    /// Whether a request carrying this `token_uuid`, from this org, must be
+    /// rejected; the org is used only when the `token_uuid` is blank (see
+    /// [`Key::for_token`]).
+    pub async fn revoked(self: &Arc<Self>, token_uuid: &str, org_uuid: &str) -> bool {
+        let Some(key) = Key::for_token(token_uuid, org_uuid) else {
+            self.metrics.outcome(OUTCOME_NO_TOKEN_UUID);
             return false;
         };
 
         let now = Instant::now();
         let mut call = {
             let mut state = self.state.lock();
-            if let Some(entry) = state.cache.get(&id).copied() {
+            if let Some(entry) = state.cache.get(&key).copied() {
                 if entry.revoked {
                     drop(state);
-                    self.metrics.outcome("revoked");
+                    self.metrics.outcome(key.outcome(true));
                     return true;
                 }
                 let age = now.duration_since(entry.fetched_at);
                 if age < self.settings.ttl {
                     if age >= self.settings.refresh_after
                         && !state.paused(now)
-                        && !state.inflight.contains_key(&id)
+                        && !state.inflight.contains_key(&key)
                     {
-                        self.start_call_locked(&mut state, id);
+                        self.start_call_locked(&mut state, key);
                     }
                     drop(state);
-                    self.metrics.outcome("not_revoked");
+                    self.metrics.outcome(key.outcome(false));
                     return false;
                 }
             }
             if state.paused(now) {
                 drop(state);
-                self.metrics.outcome("paused");
+                self.metrics.outcome(OUTCOME_PAUSED);
                 return false;
             }
-            self.start_call_locked(&mut state, id)
+            self.start_call_locked(&mut state, key)
         };
 
         // A closed channel (the call's task gone without an answer) counts as a failure.
@@ -310,43 +385,39 @@ impl RevokeChecker {
             Err(_) => None,
         };
         match answer {
-            Some(true) => {
-                self.metrics.outcome("revoked");
-                true
-            }
-            Some(false) => {
-                self.metrics.outcome("not_revoked");
-                false
+            Some(revoked) => {
+                self.metrics.outcome(key.outcome(revoked));
+                revoked
             }
             None => {
-                self.metrics.outcome("error");
+                self.metrics.outcome(OUTCOME_ERROR);
                 false
             }
         }
     }
 
-    /// Returns the call in flight for `id`, starting one if there is none.
+    /// Returns the call in flight for `key`, starting one if there is none.
     /// The call runs in its own task, so a client hanging up does not cancel
     /// a call that other requests are waiting on. Caller holds the state lock.
     fn start_call_locked(
         self: &Arc<Self>,
         state: &mut CheckerState,
-        id: Uuid,
+        key: Key,
     ) -> watch::Receiver<CallResult> {
-        if let Some(call) = state.inflight.get(&id) {
+        if let Some(call) = state.inflight.get(&key) {
             return call.clone();
         }
         let (done, call) = watch::channel(None);
-        state.inflight.insert(id, call.clone());
+        state.inflight.insert(key, call.clone());
         let this = self.clone();
         tokio::spawn(async move {
-            let answer = this.lookup(id).await;
+            let answer = this.lookup(key).await;
             {
                 let mut state = this.state.lock();
                 if let Some(revoked) = answer {
-                    this.put_locked(&mut state, id, revoked, Instant::now());
+                    this.put_locked(&mut state, key, revoked, Instant::now());
                 }
-                state.inflight.remove(&id);
+                state.inflight.remove(&key);
             }
             let _ = done.send(Some(answer));
         });
@@ -356,11 +427,9 @@ impl RevokeChecker {
     /// Makes one call and counts it; a failure may start a pause (see
     /// `PAUSE_MIN`), and is logged at most once per `PAUSE_MAX` however many
     /// calls fail.
-    async fn lookup(&self, id: Uuid) -> Option<bool> {
+    async fn lookup(&self, key: Key) -> Option<bool> {
         let mut client = self.client.clone();
-        let request = IsRevokedRequest {
-            token_uuid: id.to_string(),
-        };
+        let request = key.request();
         let result = match tokio::time::timeout(
             self.settings.call_timeout,
             client.is_revoked(request),
@@ -433,19 +502,21 @@ impl RevokeChecker {
         }
     }
 
-    /// Stores an answer. At the cap, 10% of the entries are dropped at once,
-    /// whichever they are: a dropped "revoked" entry is asked again on its
-    /// next request, and the gateway still says revoked.
-    fn put_locked(&self, state: &mut CheckerState, id: Uuid, revoked: bool, now: Instant) {
-        if !state.cache.contains_key(&id) && state.cache.len() >= self.settings.capacity {
+    /// Stores an answer, a token's or an org's alike: "revoked" is kept until
+    /// dropped (an org is never taken off the whitelist without a restart). At
+    /// the cap, 10% of the entries are dropped at once, whichever they are: a
+    /// dropped "revoked" entry is asked again on its next request, and the
+    /// gateway still says revoked.
+    fn put_locked(&self, state: &mut CheckerState, key: Key, revoked: bool, now: Instant) {
+        if !state.cache.contains_key(&key) && state.cache.len() >= self.settings.capacity {
             let drop = (self.settings.capacity / 10).max(1);
-            let victims: Vec<Uuid> = state.cache.keys().take(drop).copied().collect();
+            let victims: Vec<Key> = state.cache.keys().take(drop).copied().collect();
             for victim in victims {
                 state.cache.remove(&victim);
             }
         }
         state.cache.insert(
-            id,
+            key,
             Entry {
                 revoked,
                 fetched_at: now,
@@ -471,6 +542,10 @@ pub(crate) mod tests {
 
     const R: &str = "5b0c6f8e-3c1a-4e6b-9d2f-0a1b2c3d4e5f";
     const N: &str = "7d1e2f3a-4b5c-4d6e-8f9a-0b1c2d3e4f5a";
+    /// An org the fake gateway treats as whitelisted, so its claim-less tokens are revoked.
+    const W: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+    /// An org that is not whitelisted.
+    const O: &str = "0f1e2d3c-4b5a-4968-8776-655443322110";
 
     #[derive(Debug, Clone, Copy, Default, PartialEq)]
     pub(crate) enum Mode {
@@ -481,14 +556,20 @@ pub(crate) mod tests {
         Slow(Duration),
     }
 
-    /// An in-process authz-gateway: `IsRevoked` answers from `revoked`, or fails as `mode` says.
+    /// An in-process authz-gateway: `IsRevoked` answers a token_uuid from
+    /// `revoked` and an empty one by its org from `revoked_orgs` (the
+    /// whitelist), or fails as `mode` says.
     #[derive(Default)]
     pub(crate) struct FakeGateway {
         pub(crate) revoked: Mutex<HashSet<String>>,
+        pub(crate) revoked_orgs: Mutex<HashSet<String>>,
         pub(crate) mode: Mutex<Mode>,
-        /// Calls with a token_uuid; the start-up call (empty) is not counted.
+        /// Calls with a token_uuid or an org; the start-up call (both empty) is not counted.
         pub(crate) calls: AtomicUsize,
+        /// Start-up calls: an empty token_uuid and an empty org.
+        pub(crate) warmups: AtomicUsize,
         pub(crate) asked: Mutex<Vec<String>>,
+        pub(crate) asked_orgs: Mutex<Vec<String>>,
     }
 
     impl FakeGateway {
@@ -509,13 +590,21 @@ pub(crate) mod tests {
             &self,
             request: Request<IsRevokedRequest>,
         ) -> Result<Response<IsRevokedResponse>, Status> {
-            let id = request.into_inner().token_uuid;
-            if id.is_empty() {
+            let IsRevokedRequest {
+                token_uuid: id,
+                org_uuid: org,
+            } = request.into_inner();
+            let gateway = &self.0;
+            if id.is_empty() && org.is_empty() {
+                gateway.warmups.fetch_add(1, Ordering::SeqCst);
                 return Ok(Response::new(IsRevokedResponse { revoked: false }));
             }
-            let gateway = &self.0;
             gateway.calls.fetch_add(1, Ordering::SeqCst);
-            gateway.asked.lock().push(id.clone());
+            if id.is_empty() {
+                gateway.asked_orgs.lock().push(org.clone());
+            } else {
+                gateway.asked.lock().push(id.clone());
+            }
             let mode = *gateway.mode.lock();
             match mode {
                 Mode::Unavailable => return Err(Status::unavailable("valkey lookup failed")),
@@ -523,7 +612,11 @@ pub(crate) mod tests {
                 Mode::Slow(delay) => tokio::time::sleep(delay).await,
                 Mode::Answer => {}
             }
-            let revoked = gateway.revoked.lock().contains(&id);
+            let revoked = if id.is_empty() {
+                gateway.revoked_orgs.lock().contains(&org)
+            } else {
+                gateway.revoked.lock().contains(&id)
+            };
             Ok(Response::new(IsRevokedResponse { revoked }))
         }
     }
@@ -648,11 +741,11 @@ pub(crate) mod tests {
         let (addr, _stop) = start(gateway.clone()).await;
         let checker = checker(addr, Settings::default());
 
-        assert!(checker.revoked(R).await);
-        assert!(!checker.revoked(N).await);
+        assert!(checker.revoked(R, O).await);
+        assert!(!checker.revoked(N, O).await);
         assert_eq!(gateway.calls(), 2);
-        assert!(checker.revoked(R).await);
-        assert!(!checker.revoked(N).await);
+        assert!(checker.revoked(R, O).await);
+        assert!(!checker.revoked(N, O).await);
         assert_eq!(gateway.calls(), 2, "both answers are reused");
         assert_eq!(outcomes(&checker, "revoked"), 2);
         assert_eq!(outcomes(&checker, "not_revoked"), 2);
@@ -660,16 +753,159 @@ pub(crate) mod tests {
         assert_eq!(lookups(&checker, "error"), 0);
     }
 
+    #[test]
+    fn keys_split_three_ways() {
+        let r = Uuid::parse_str(R).unwrap();
+        let w = Uuid::parse_str(W).unwrap();
+        // A token_uuid is asked by itself, whatever the org.
+        assert_eq!(Key::for_token(R, ""), Some(Key::Token(r)));
+        assert_eq!(
+            Key::for_token(&R.to_uppercase(), "org-1"),
+            Some(Key::Token(r))
+        );
+        // A non-UUID token_uuid is never asked, even with a usable org.
+        assert_eq!(Key::for_token("not-a-uuid", W), None);
+        assert_eq!(Key::for_token("5b0c6f8e-3c1a-4e6b-9d2f", W), None);
+        // No claim (missing, null and non-string arrive as ""), or a blank one: asked by the org.
+        assert_eq!(Key::for_token("", W), Some(Key::Org(w)));
+        assert_eq!(
+            Key::for_token(" \t", &format!(" {} ", W.to_uppercase())),
+            Some(Key::Org(w))
+        );
+        // ...unless the org is not a UUID.
+        for org in ["", "  ", "org-1", "not-a-uuid"] {
+            assert_eq!(Key::for_token("", org), None, "{org:?}");
+        }
+        // A token and an org with the same UUID are different keys.
+        assert_ne!(Key::Token(w), Key::Org(w));
+        assert_eq!(canonical_uuid(&format!(" {} ", W.to_uppercase())), W);
+        assert_eq!(canonical_uuid("org-1"), "org-1");
+    }
+
     #[tokio::test]
-    async fn tokens_without_a_uuid_are_allowed_without_a_call() {
+    async fn unusable_ids_are_allowed_without_a_call() {
+        let gateway = Arc::new(FakeGateway::default());
+        gateway.revoked_orgs.lock().insert(W.to_string());
+        let (addr, _stop) = start(gateway.clone()).await;
+        let checker = checker(addr, Settings::default());
+        for (token_uuid, org) in [
+            ("not-a-uuid", W),
+            ("5b0c6f8e-3c1a-4e6b-9d2f", W),
+            ("", ""),
+            ("  ", "  "),
+            ("", "org-1"),
+            ("", "not-a-uuid"),
+        ] {
+            assert!(
+                !checker.revoked(token_uuid, org).await,
+                "{token_uuid:?} {org:?}"
+            );
+        }
+        assert_eq!(gateway.calls(), 0);
+        assert_eq!(outcomes(&checker, "no_token_uuid"), 6);
+    }
+
+    #[tokio::test]
+    async fn tokens_without_the_claim_are_asked_by_org() {
+        let gateway = Arc::new(FakeGateway::default());
+        gateway.revoked_orgs.lock().insert(W.to_string());
+        let (addr, _stop) = start(gateway.clone()).await;
+        let checker = checker(addr, Settings::default());
+
+        assert!(checker.revoked("", W).await, "a whitelisted org");
+        assert!(
+            checker.revoked("  ", &W.to_uppercase()).await,
+            "the same org, from the cache"
+        );
+        assert!(!checker.revoked("", O).await, "an org not whitelisted");
+        assert!(!checker.revoked("", O).await);
+        assert_eq!(gateway.calls(), 2);
+        assert_eq!(
+            *gateway.asked_orgs.lock(),
+            vec![W.to_string(), O.to_string()]
+        );
+        assert!(gateway.asked.lock().is_empty(), "no token_uuid sent");
+        assert_eq!(outcomes(&checker, "no_token_uuid_revoked"), 2);
+        assert_eq!(outcomes(&checker, "no_token_uuid_not_revoked"), 2);
+        assert_eq!(outcomes(&checker, "revoked"), 0);
+        assert_eq!(outcomes(&checker, "not_revoked"), 0);
+
+        // A token whose token_uuid is the org's UUID is its own key, asked by token_uuid.
+        assert!(!checker.revoked(W, O).await);
+        assert_eq!(gateway.calls(), 3);
+        assert_eq!(*gateway.asked.lock(), vec![W.to_string()]);
+        assert!(
+            checker.revoked("", W).await,
+            "the org's answer is untouched"
+        );
+        assert_eq!(gateway.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_orgs_answer_is_cached_like_a_tokens() {
+        let gateway = Arc::new(FakeGateway::default());
+        gateway.revoked_orgs.lock().insert(W.to_string());
+        let (addr, _stop) = start(gateway.clone()).await;
+        let checker = checker(
+            addr,
+            Settings {
+                ttl: Duration::from_millis(100),
+                refresh_after: Duration::from_millis(60),
+                ..Settings::default()
+            },
+        );
+
+        assert!(checker.revoked("", W).await);
+        assert!(!checker.revoked("", O).await);
+        gateway.revoked_orgs.lock().clear();
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(checker.revoked("", W).await, "revoked: kept past the TTL");
+        assert_eq!(gateway.calls(), 2);
+        assert!(!checker.revoked("", O).await, "not revoked: asked again");
+        assert_eq!(gateway.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_claimless_misses_share_one_call() {
+        let gateway = Arc::new(FakeGateway::default());
+        *gateway.mode.lock() = Mode::Slow(Duration::from_millis(100));
+        gateway.revoked_orgs.lock().insert(W.to_string());
+        let (addr, _stop) = start(gateway.clone()).await;
+        let checker = checker(addr, Settings::default());
+
+        let answers = futures::future::join_all((0..20).map(|_| checker.revoked("", W))).await;
+        assert!(answers.into_iter().all(|revoked| revoked));
+        assert_eq!(gateway.calls(), 1);
+        assert_eq!(outcomes(&checker, "no_token_uuid_revoked"), 20);
+    }
+
+    #[tokio::test]
+    async fn a_failed_org_lookup_allows_and_counts_as_an_error() {
+        let gateway = Arc::new(FakeGateway::default());
+        *gateway.mode.lock() = Mode::Unimplemented;
+        gateway.revoked_orgs.lock().insert(W.to_string());
+        let (addr, _stop) = start(gateway.clone()).await;
+        let checker = checker(addr, short_pauses());
+
+        assert!(!checker.revoked("", W).await);
+        assert!(!checker.revoked("", W).await, "paused");
+        assert_eq!(gateway.calls(), 1);
+        assert_eq!(outcomes(&checker, "error"), 1);
+        assert_eq!(outcomes(&checker, "paused"), 1);
+        assert_eq!(lookups(&checker, "error"), 1);
+    }
+
+    #[tokio::test]
+    async fn the_start_up_call_sends_no_id_and_no_org() {
         let gateway = Arc::new(FakeGateway::default());
         let (addr, _stop) = start(gateway.clone()).await;
         let checker = checker(addr, Settings::default());
-        for token_uuid in ["", "  ", "not-a-uuid", "5b0c6f8e-3c1a-4e6b-9d2f"] {
-            assert!(!checker.revoked(token_uuid).await);
-        }
+        wait_until("the start-up call", || {
+            gateway.warmups.load(Ordering::SeqCst) == 1
+        })
+        .await;
         assert_eq!(gateway.calls(), 0);
-        assert_eq!(outcomes(&checker, "no_token_uuid"), 4);
+        assert_eq!(lookups(&checker, "ok") + lookups(&checker, "error"), 0);
     }
 
     #[tokio::test]
@@ -679,9 +915,9 @@ pub(crate) mod tests {
         let (addr, _stop) = start(gateway.clone()).await;
         let checker = checker(addr, Settings::default());
 
-        assert!(checker.revoked(&format!(" {} ", R.to_uppercase())).await);
+        assert!(checker.revoked(&format!(" {} ", R.to_uppercase()), O).await);
         assert!(
-            checker.revoked(&R.replace('-', "")).await,
+            checker.revoked(&R.replace('-', ""), O).await,
             "the same id, from the cache"
         );
         assert_eq!(*gateway.asked.lock(), vec![R.to_string()]);
@@ -701,10 +937,10 @@ pub(crate) mod tests {
             },
         );
 
-        assert!(checker.revoked(R).await);
+        assert!(checker.revoked(R, O).await);
         gateway.revoked.lock().clear();
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(checker.revoked(R).await, "past the TTL, still revoked");
+        assert!(checker.revoked(R, O).await, "past the TTL, still revoked");
         assert_eq!(gateway.calls(), 1);
     }
 
@@ -721,29 +957,29 @@ pub(crate) mod tests {
             },
         );
 
-        assert!(!checker.revoked(N).await);
+        assert!(!checker.revoked(N, O).await);
         gateway.revoked.lock().insert(N.to_string());
-        assert!(!checker.revoked(N).await, "fresh entry: no call");
+        assert!(!checker.revoked(N, O).await, "fresh entry: no call");
         assert_eq!(gateway.calls(), 1);
 
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert!(
-            !checker.revoked(N).await,
+            !checker.revoked(N, O).await,
             "old entry: still used, refreshed behind it"
         );
         wait_until("the refresh", || {
             gateway.calls() == 2 && checker.state.lock().inflight.is_empty()
         })
         .await;
-        assert!(checker.revoked(N).await, "the refresh saw the revoke");
+        assert!(checker.revoked(N, O).await, "the refresh saw the revoke");
         assert_eq!(gateway.calls(), 2);
 
         // An entry past the TTL is asked again inline.
         let other = "11111111-2222-4333-8444-555555555555";
-        assert!(!checker.revoked(other).await);
+        assert!(!checker.revoked(other, O).await);
         tokio::time::sleep(Duration::from_millis(450)).await;
         let before = gateway.calls();
-        assert!(!checker.revoked(other).await);
+        assert!(!checker.revoked(other, O).await);
         assert_eq!(gateway.calls(), before + 1);
     }
 
@@ -755,7 +991,7 @@ pub(crate) mod tests {
         let (addr, _stop) = start(gateway.clone()).await;
         let checker = checker(addr, Settings::default());
 
-        let answers = futures::future::join_all((0..20).map(|_| checker.revoked(R))).await;
+        let answers = futures::future::join_all((0..20).map(|_| checker.revoked(R, O))).await;
         assert!(answers.into_iter().all(|revoked| revoked));
         assert_eq!(gateway.calls(), 1);
         assert_eq!(lookups(&checker, "ok"), 1);
@@ -772,7 +1008,7 @@ pub(crate) mod tests {
 
         let caller = {
             let checker = checker.clone();
-            tokio::spawn(async move { checker.revoked(R).await })
+            tokio::spawn(async move { checker.revoked(R, O).await })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
         caller.abort();
@@ -780,7 +1016,7 @@ pub(crate) mod tests {
             checker.state.lock().inflight.is_empty()
         })
         .await;
-        assert!(checker.revoked(R).await, "answered from the cache");
+        assert!(checker.revoked(R, O).await, "answered from the cache");
         assert_eq!(gateway.calls(), 1);
     }
 
@@ -805,31 +1041,31 @@ pub(crate) mod tests {
         let ids: Vec<String> = (0..12).map(|_| Uuid::new_v4().to_string()).collect();
 
         for id in &ids[..3] {
-            assert!(!checker.revoked(id).await);
+            assert!(!checker.revoked(id, O).await);
         }
         assert_eq!(gateway.calls(), 3);
-        assert!(!checker.revoked(&ids[3]).await);
+        assert!(!checker.revoked(&ids[3], O).await);
         assert_eq!(gateway.calls(), 3, "paused after the third");
         assert_eq!(outcomes(&checker, "error"), 3);
         assert_eq!(outcomes(&checker, "paused"), 1);
 
         // Still failing after the pause: the next failure pauses at once.
         tokio::time::sleep(Duration::from_millis(220)).await;
-        assert!(!checker.revoked(&ids[4]).await);
-        assert!(!checker.revoked(&ids[5]).await);
+        assert!(!checker.revoked(&ids[4], O).await);
+        assert!(!checker.revoked(&ids[5], O).await);
         assert_eq!(gateway.calls(), 4);
 
         // Back: a successful call resets the count, so it takes three failures again.
         *gateway.mode.lock() = Mode::Answer;
         tokio::time::sleep(Duration::from_millis(220)).await;
-        assert!(!checker.revoked(&ids[6]).await);
+        assert!(!checker.revoked(&ids[6], O).await);
         assert_eq!(lookups(&checker, "ok"), 1);
         *gateway.mode.lock() = Mode::Unavailable;
         for id in &ids[7..10] {
-            assert!(!checker.revoked(id).await);
+            assert!(!checker.revoked(id, O).await);
         }
         assert_eq!(gateway.calls(), 8);
-        assert!(!checker.revoked(&ids[10]).await);
+        assert!(!checker.revoked(&ids[10], O).await);
         assert_eq!(gateway.calls(), 8);
     }
 
@@ -849,12 +1085,15 @@ pub(crate) mod tests {
             );
 
             let started = Instant::now();
-            assert!(!checker.revoked(R).await, "{mode:?}: a failed call allows");
+            assert!(
+                !checker.revoked(R, O).await,
+                "{mode:?}: a failed call allows"
+            );
             assert!(
                 started.elapsed() < Duration::from_millis(250),
                 "{mode:?}: bounded by the call timeout"
             );
-            assert!(!checker.revoked(R).await, "{mode:?}");
+            assert!(!checker.revoked(R, O).await, "{mode:?}");
             assert_eq!(gateway.calls(), 1, "{mode:?}: paused after one");
             assert_eq!(outcomes(&checker, "error"), 1);
             assert_eq!(outcomes(&checker, "paused"), 1);
@@ -872,21 +1111,21 @@ pub(crate) mod tests {
             .unwrap();
         let checker = checker(addr, short_pauses());
         for _ in 0..3 {
-            assert!(!checker.revoked(R).await);
+            assert!(!checker.revoked(R, O).await);
         }
         assert_eq!(
             lookups(&checker, "error"),
             3,
             "refused is UNAVAILABLE: three calls before a pause"
         );
-        assert!(!checker.revoked(R).await);
+        assert!(!checker.revoked(R, O).await);
         assert_eq!(outcomes(&checker, "paused"), 1);
 
         let gateway = Arc::new(FakeGateway::default());
         gateway.revoked.lock().insert(R.to_string());
         let _stop = serve(gateway.clone(), TcpListener::bind(addr).await.unwrap());
         tokio::time::sleep(Duration::from_millis(220)).await;
-        assert!(checker.revoked(R).await, "reconnected after the pause");
+        assert!(checker.revoked(R, O).await, "reconnected after the pause");
         assert_eq!(gateway.calls(), 1);
         let state = checker.state.lock();
         assert_eq!((state.failures, state.pauses), (0, 0));
@@ -904,10 +1143,10 @@ pub(crate) mod tests {
                 ..Settings::default()
             },
         );
-        assert!(!checker.revoked(R).await);
+        assert!(!checker.revoked(R, O).await);
         let first = checker.state.lock().last_failure_log.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(!checker.revoked(N).await);
+        assert!(!checker.revoked(N, O).await);
         assert_eq!(gateway.calls(), 2);
         assert_eq!(checker.state.lock().last_failure_log, Some(first));
     }
@@ -924,7 +1163,8 @@ pub(crate) mod tests {
         .unwrap();
         let now = Instant::now();
         let mut state = checker.state.lock();
-        let ids: Vec<Uuid> = (0..21).map(|_| Uuid::new_v4()).collect();
+        let mut ids: Vec<Key> = (0..20).map(|_| Key::Token(Uuid::new_v4())).collect();
+        ids.push(Key::Org(Uuid::new_v4()));
         for id in &ids[..20] {
             checker.put_locked(&mut state, *id, false, now);
         }
@@ -942,8 +1182,8 @@ pub(crate) mod tests {
         let checker = checker(addr, Settings::default());
         let registry = Registry::new();
         checker.register_metrics(&registry).unwrap();
-        checker.revoked(R).await;
-        checker.revoked("").await;
+        checker.revoked(R, O).await;
+        checker.revoked("", W).await;
         let names: Vec<String> = registry
             .gather()
             .iter()

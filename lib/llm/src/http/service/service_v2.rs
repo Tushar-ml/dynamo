@@ -64,7 +64,6 @@ pub struct State {
     flexprice_config: Arc<super::flexprice::FlexPriceConfig>,
     flexprice_client: Option<Arc<super::flexprice::FlexPriceClient>>,
     flexprice_balance_checker: Option<Arc<super::flexprice::BalanceChecker>>,
-    // Temporary: remove when AI gateway ships
     revoke_checker: Option<Arc<super::flexprice::RevokeChecker>>,
 }
 
@@ -165,7 +164,6 @@ impl State {
         }
     }
 
-    // Temporary: remove when AI gateway ships
     pub fn with_revoke_checker(
         mut self,
         revoke_checker: Option<Arc<super::flexprice::RevokeChecker>>,
@@ -199,8 +197,8 @@ impl State {
         self.flexprice_balance_checker.clone()
     }
 
-    /// Temporary: remove when AI gateway ships. The revoked-token check, if
-    /// `DYN_AUTH_ENABLED=true` and `REVOKE_AUTH_GRPC_TARGET` is a valid target.
+    /// The revoked-token check, if `DYN_AUTH_ENABLED=true` and
+    /// `REVOKE_AUTH_GRPC_TARGET` is a valid target.
     pub fn revoke_checker(&self) -> Option<Arc<super::flexprice::RevokeChecker>> {
         self.revoke_checker.clone()
     }
@@ -571,8 +569,8 @@ impl HttpServiceConfigBuilder {
             flexprice_enabled = flexprice_config.enabled,
             "Auth/FlexPrice billing configuration"
         );
-        // Temporary: remove when AI gateway ships. Read beside the auth config but
-        // never fails the build: a bad target is logged and leaves the check off.
+        // Read beside the auth config but never fails the build: a bad target is
+        // logged and leaves the check off.
         let revoke_checker = if auth_config.enabled {
             super::flexprice::RevokeChecker::from_env()
         } else {
@@ -649,7 +647,6 @@ impl HttpServiceConfigBuilder {
         if let Err(e) = ensure_transport_metrics_registered_prometheus(&registry) {
             tracing::warn!("Failed to register transport metrics: {}", e);
         }
-        // Temporary: remove when AI gateway ships
         if let Some(checker) = state.revoke_checker()
             && let Err(e) = checker.register_metrics(&registry)
         {
@@ -932,8 +929,15 @@ mod tests {
         .await;
     }
 
-    // Temporary: remove when AI gateway ships
     fn playground_token(org_uuid: &str, token_uuid: Option<&str>) -> String {
+        playground_token_with_claim(org_uuid, token_uuid.map(Into::into))
+    }
+
+    /// A token whose `token_uuid` claim is `token_uuid` as given (any JSON), or absent.
+    fn playground_token_with_claim(
+        org_uuid: &str,
+        token_uuid: Option<serde_json::Value>,
+    ) -> String {
         let exp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -941,7 +945,7 @@ mod tests {
             + 3600;
         let mut claims = serde_json::json!({"uuid": "subject-1", "org_uuid": org_uuid, "exp": exp});
         if let Some(token_uuid) = token_uuid {
-            claims["token_uuid"] = token_uuid.into();
+            claims["token_uuid"] = token_uuid;
         }
         super::super::flexprice::sign_test_jwt(
             "HS256",
@@ -951,7 +955,6 @@ mod tests {
         )
     }
 
-    // Temporary: remove when AI gateway ships
     /// Status and body of a chat completion with `token`.
     async fn chat(port: u16, token: &str) -> (reqwest::StatusCode, String) {
         let resp = reqwest::Client::new()
@@ -964,22 +967,26 @@ mod tests {
         (resp.status(), resp.text().await.unwrap_or_default())
     }
 
-    // Temporary: remove when AI gateway ships
     #[tokio::test]
     async fn test_revoked_token_is_rejected_on_inference_routes() {
         use super::super::flexprice::revoke_tests::{FakeGateway, Mode, start};
 
         const REVOKED: &str = "5b0c6f8e-3c1a-4e6b-9d2f-0a1b2c3d4e5f";
         const ACTIVE: &str = "7d1e2f3a-4b5c-4d6e-8f9a-0b1c2d3e4f5a";
+        // Whitelisted on the gateway: its tokens without token_uuid are revoked.
+        const LISTED: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+        const UNLISTED: &str = "0f1e2d3c-4b5a-4968-8776-655443322110";
         let gateway = Arc::new(FakeGateway::default());
         gateway.revoked.lock().insert(REVOKED.to_string());
+        gateway.revoked_orgs.lock().insert(LISTED.to_string());
         let (addr, _stop) = start(gateway.clone()).await;
+        let valid_orgs = format!("{LISTED},{UNLISTED},org-1");
 
         temp_env::async_with_vars(
             [
                 ("DYN_AUTH_ENABLED", Some("true")),
                 ("DYN_AUTH_SECRET_KEY", Some("test-secret")),
-                ("DYN_AUTH_VALID_ORGS", Some("org-1")),
+                ("DYN_AUTH_VALID_ORGS", Some(valid_orgs.as_str())),
                 ("REVOKE_AUTH_GRPC_TARGET", Some(addr.to_string().as_str())),
             ],
             async {
@@ -997,20 +1004,37 @@ mod tests {
                 });
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-                let (status, body) = chat(port, &playground_token("org-1", Some(REVOKED))).await;
+                let (status, body) = chat(port, &playground_token(LISTED, Some(REVOKED))).await;
                 assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
                 assert!(body.contains("token revoked"), "{body}");
                 let (status, _) = chat(
                     port,
-                    &playground_token("org-1", Some(&REVOKED.to_uppercase())),
+                    &playground_token(LISTED, Some(&REVOKED.to_uppercase())),
                 )
                 .await;
                 assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
 
+                // No token_uuid (missing, null, not a string, blank) in a whitelisted org: denied,
+                // with one call for the org.
+                for claim in [
+                    None,
+                    Some(serde_json::Value::Null),
+                    Some(serde_json::json!(42)),
+                    Some(serde_json::json!("  ")),
+                ] {
+                    let (status, body) =
+                        chat(port, &playground_token_with_claim(LISTED, claim.clone())).await;
+                    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{claim:?}");
+                    assert!(body.contains("token revoked"), "{claim:?}: {body}");
+                }
+
                 // Past auth: the unknown model, not 401.
                 for token in [
-                    playground_token("org-1", Some(ACTIVE)),
+                    playground_token(LISTED, Some(ACTIVE)),
+                    playground_token(UNLISTED, None),
+                    // Not asked: a non-UUID org without the claim, a non-UUID token_uuid.
                     playground_token("org-1", None),
+                    playground_token(LISTED, Some("not-a-uuid")),
                 ] {
                     let (status, body) = chat(port, &token).await;
                     assert_ne!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
@@ -1019,16 +1043,23 @@ mod tests {
                 let (status, body) = chat(port, &playground_token("org-2", Some(REVOKED))).await;
                 assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
                 assert!(body.contains("not permitted"), "{body}");
+                let (status, body) = chat(port, &playground_token("org-2", None)).await;
+                assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+                assert!(body.contains("not permitted"), "{body}");
                 assert_eq!(
                     gateway.calls(),
-                    2,
-                    "the UPPER-case id, claim-less token and other org cost no call"
+                    4,
+                    "two token_uuids and two orgs; the rest are cached or never asked"
+                );
+                assert_eq!(
+                    *gateway.asked_orgs.lock(),
+                    vec![LISTED.to_string(), UNLISTED.to_string()]
                 );
 
                 // A failing gateway lets every token through (fail open).
                 *gateway.mode.lock() = Mode::Unavailable;
                 let other = "11111111-2222-4333-8444-555555555555";
-                let (status, _) = chat(port, &playground_token("org-1", Some(other))).await;
+                let (status, _) = chat(port, &playground_token(LISTED, Some(other))).await;
                 assert_ne!(status, reqwest::StatusCode::UNAUTHORIZED);
 
                 let metrics = reqwest::get(format!("http://localhost:{port}/metrics"))
@@ -1037,14 +1068,18 @@ mod tests {
                     .text()
                     .await
                     .unwrap();
-                assert!(
-                    metrics.contains(r#"proxy_revoke_checks_total{outcome="revoked"} 2"#),
-                    "{metrics}"
-                );
-                assert!(
-                    metrics.contains(r#"proxy_revoke_checks_total{outcome="no_token_uuid"} 1"#)
-                );
-                assert!(metrics.contains(r#"proxy_revoke_store_calls_total{result="error"} 1"#));
+                for line in [
+                    r#"proxy_revoke_checks_total{outcome="revoked"} 2"#,
+                    r#"proxy_revoke_checks_total{outcome="not_revoked"} 1"#,
+                    r#"proxy_revoke_checks_total{outcome="no_token_uuid_revoked"} 4"#,
+                    r#"proxy_revoke_checks_total{outcome="no_token_uuid_not_revoked"} 1"#,
+                    r#"proxy_revoke_checks_total{outcome="no_token_uuid"} 2"#,
+                    r#"proxy_revoke_checks_total{outcome="error"} 1"#,
+                    r#"proxy_revoke_store_calls_total{result="ok"} 4"#,
+                    r#"proxy_revoke_store_calls_total{result="error"} 1"#,
+                ] {
+                    assert!(metrics.contains(line), "{line}\n{metrics}");
+                }
 
                 cancel_token.cancel();
                 handle.abort();
@@ -1053,7 +1088,6 @@ mod tests {
         .await;
     }
 
-    // Temporary: remove when AI gateway ships
     #[tokio::test]
     async fn test_revoke_check_needs_auth_and_a_valid_target() {
         for (auth, target) in [

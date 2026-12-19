@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::auth::{self, AuthError};
 use super::balance::BalanceStatus;
+use super::revoke::canonical_uuid;
 use crate::http::service::service_v2;
 
 /// The JWT-verified org UUID. Inserted into the request's typed extension map
@@ -55,12 +56,16 @@ pub async fn auth_middleware(
         Err(err) => return err.into_response(),
     };
 
-    // Temporary: remove when AI gateway ships
     // Asked after the org allowlist, so requests rejected there never cost a revoke lookup.
+    // A token without `token_uuid` is asked by its org.
     if let Some(checker) = state.revoke_checker()
-        && checker.revoked(&ctx.token_uuid).await
+        && checker.revoked(&ctx.token_uuid, &ctx.org_uuid).await
     {
-        tracing::warn!(org = %ctx.org_uuid, token_uuid = %ctx.token_uuid, "Unauthorized access: revoked token");
+        if ctx.token_uuid.trim().is_empty() {
+            tracing::warn!(org = %canonical_uuid(&ctx.org_uuid), "Unauthorized access: token without token_uuid");
+        } else {
+            tracing::warn!(org = %ctx.org_uuid, token_uuid = %ctx.token_uuid, "Unauthorized access: revoked token");
+        }
         return AuthError {
             status: StatusCode::UNAUTHORIZED,
             message: "token revoked".to_string(),
