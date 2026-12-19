@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Copy of authz-gateway's proto/auth.proto (keep in sync); native auth calls IsRevoked (http/service/flexprice/revoke.rs).
+
+syntax = "proto3";
+
+package auth;
+
+service Auth {
+  rpc Check(CheckRequest) returns (CheckResponse);
+  // Whether a playground token is revoked, from Valkey. For proxies; no JWT and no org allowlist. Only a token whose
+  // stored org is in `REVOKE_ORG_WHITELIST` counts as revoked; with none listed, nothing does. A non-UUID is
+  // `revoked: false`; a failed lookup is UNAVAILABLE, which callers treat as a failure (allow and pause). An empty
+  // `token_uuid` (a token without the claim) is `revoked: true` when `org_uuid` is whitelisted, with no lookup.
+  rpc IsRevoked(IsRevokedRequest) returns (IsRevokedResponse);
+}
+
+message CheckRequest {
+  // Metadata is passed in headers, no body needed
+}
+
+message CheckResponse {
+  bool allowed = 1;
+}
+
+message IsRevokedRequest {
+  // The token's `token_uuid` claim, any UUID spelling; empty when the token has none.
+  string token_uuid = 1;
+  // The token's `org_uuid` claim; read only when `token_uuid` is empty.
+  string org_uuid = 2;
+}
+
+message IsRevokedResponse {
+  bool revoked = 1;
+}
